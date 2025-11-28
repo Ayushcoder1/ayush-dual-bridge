@@ -6,6 +6,8 @@ from datetime import datetime
 from torchvision.utils import make_grid, save_image
 from Register import Registers
 from datasets.custom import CustomSingleDataset, CustomAlignedDataset, CustomInpaintingDataset
+# Ensure custom MRI dataset registers itself with the registry
+import datasets.mri_paired  # registers 'mri_paired_slices'
 import matplotlib.pyplot as plt
 
 

@@ -6,15 +6,27 @@ from torch.utils.data import DataLoader
 from PIL import Image
 from Register import Registers
 from model.BrownianBridge.BrownianBridgeModel import BrownianBridgeModel
-from model.BrownianBridge.LatentBrownianBridgeModel import LatentBrownianBridgeModel
-from model.BrownianBridge.DualBrownianBridgeModel import DualBrownianBridgeModel
+try:
+    from model.BrownianBridge.LatentBrownianBridgeModel import LatentBrownianBridgeModel
+except Exception:
+    LatentBrownianBridgeModel = None
+try:
+    from model.BrownianBridge.DualBrownianBridgeModel import DualBrownianBridgeModel
+except Exception:
+    DualBrownianBridgeModel = None
 from model.BrownianBridge.ABridge import ABridgeModel
 from runners.DiffusionBasedModelRunners.DiffusionBaseRunner import DiffusionBaseRunner
 from runners.utils import weights_init, get_optimizer, get_dataset, make_dir, get_image_grid, save_single_image
 from tqdm.autonotebook import tqdm
 from torchsummary import summary
-from model.BrownianBridge.LinearABridge import LinearABridgeModel
-from model.BrownianBridge.LinearABridge_without_t import LinearABridgeModelWt
+try:
+    from model.BrownianBridge.LinearABridge import LinearABridgeModel
+except Exception:
+    LinearABridgeModel = None
+try:
+    from model.BrownianBridge.LinearABridge_without_t import LinearABridgeModelWt
+except Exception:
+    LinearABridgeModelWt = None
 
 
 @Registers.runners.register_with_name('BBDMRunner')
@@ -30,14 +42,18 @@ class BBDMRunner(DiffusionBaseRunner):
         if config.model.model_type == "BBDM":
             bbdmnet = BrownianBridgeModel(config.model).to(config.training.device[0])
         elif config.model.model_type == "LBBDM":
+            assert LatentBrownianBridgeModel is not None, "LatentBrownianBridgeModel not available in this repo"
             bbdmnet = LatentBrownianBridgeModel(config.model).to(config.training.device[0])
         elif config.model.model_type == "DBBDM":
+            assert DualBrownianBridgeModel is not None, "DualBrownianBridgeModel not available in this repo"
             bbdmnet = DualBrownianBridgeModel(config.model).to(config.training.device[0])
         elif config.model.model_type == "ABridge":
             bbdmnet = ABridgeModel(config.model).to(config.training.device[0])
         elif config.model.model_type == "LinearABridge":
+            assert LinearABridgeModel is not None, "LinearABridgeModel not available in this repo"
             bbdmnet = LinearABridgeModel(config.model).to(config.training.device[0])
         elif config.model.model_type == "LinearABridge_without_condition":
+            assert LinearABridgeModelWt is not None, "LinearABridgeModelWt not available in this repo"
             bbdmnet = LinearABridgeModelWt(config.model).to(config.training.device[0])
         else:
             raise NotImplementedError

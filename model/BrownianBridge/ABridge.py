@@ -37,6 +37,29 @@ class ABridgeModel(nn.Module):
 
         self.denoise_fn = UNetModel(**vars(model_params.UNetParams))
 
+        # sampling schedule
+        self.skip_sample = model_params.skip_sample
+        self.sample_type = model_params.sample_type
+        self.sample_step = model_params.sample_step
+        self.steps = None
+        self.register_schedule()
+
+    def register_schedule(self):
+        # Build a descending list of timesteps from T to 1 (no 0 step for ABridge)
+        if self.skip_sample:
+            if self.sample_type == 'linear':
+                steps = torch.linspace(self.num_timesteps, 1, steps=self.sample_step)
+                self.steps = steps.long()
+            elif self.sample_type == 'cosine':
+                steps = np.linspace(start=1, stop=self.num_timesteps, num=self.sample_step)
+                steps = (np.cos(steps / self.num_timesteps * np.pi) + 1.) / 2. * self.num_timesteps
+                steps = steps[::-1]  # ensure descending
+                self.steps = torch.from_numpy(steps).long()
+            else:
+                raise NotImplementedError
+        else:
+            self.steps = torch.arange(self.num_timesteps, 0, -1)
+
     def apply(self, weight_init):
         self.denoise_fn.apply(weight_init)
         return self
