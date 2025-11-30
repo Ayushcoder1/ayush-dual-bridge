@@ -9,6 +9,10 @@ import yaml
 
 from utils import dict2namespace
 from model.BrownianBridge.ABridge import ABridgeModel
+try:
+    from model.BrownianBridge.ABridge import ABridgeHybridModel
+except Exception:
+    ABridgeHybridModel = None
 from datasets.mri_paired import _minmax_norm, _resize
 
 
@@ -115,7 +119,12 @@ def main():
     use_cpu = (args.gpu_ids == "-1" or not torch.cuda.is_available())
     device = torch.device("cpu" if use_cpu else f"cuda:{args.gpu_ids.split(',')[0]}")
 
-    net = ABridgeModel(config.model)
+    model_type = getattr(config.model, "model_type", "ABridge")
+    if model_type == "ABridgeHybrid" and ABridgeHybridModel is not None:
+        net = ABridgeHybridModel(config.model)
+    else:
+        net = ABridgeModel(config.model)
+
     state = torch.load(args.ckpt, map_location="cpu")
     net.load_state_dict(state["model"])
     net = net.to(device)
@@ -158,4 +167,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

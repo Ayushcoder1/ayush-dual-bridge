@@ -15,6 +15,10 @@ try:
 except Exception:
     DualBrownianBridgeModel = None
 from model.BrownianBridge.ABridge import ABridgeModel
+try:
+    from model.BrownianBridge.ABridge import ABridgeHybridModel
+except Exception:
+    ABridgeHybridModel = None
 from runners.DiffusionBasedModelRunners.DiffusionBaseRunner import DiffusionBaseRunner
 from runners.utils import weights_init, get_optimizer, get_dataset, make_dir, get_image_grid, save_single_image
 from tqdm.autonotebook import tqdm
@@ -49,6 +53,9 @@ class BBDMRunner(DiffusionBaseRunner):
             bbdmnet = DualBrownianBridgeModel(config.model).to(config.training.device[0])
         elif config.model.model_type == "ABridge":
             bbdmnet = ABridgeModel(config.model).to(config.training.device[0])
+        elif config.model.model_type == "ABridgeHybrid":
+            assert ABridgeHybridModel is not None, "ABridgeHybridModel not available in this repo"
+            bbdmnet = ABridgeHybridModel(config.model).to(config.training.device[0])
         elif config.model.model_type == "LinearABridge":
             assert LinearABridgeModel is not None, "LinearABridgeModel not available in this repo"
             bbdmnet = LinearABridgeModel(config.model).to(config.training.device[0])
@@ -219,6 +226,18 @@ class BBDMRunner(DiffusionBaseRunner):
         (x, x_name), (x_cond, x_cond_name) = batch
         x = x.to(self.config.training.device[0])
         x_cond = x_cond.to(self.config.training.device[0])
+
+        # Optional progressive timestep curriculum for ABridge-like models
+        params = getattr(self.config.model, "BB", None)
+        if params is not None and params.params.__contains__("progressive_training") and params.params.progressive_training:
+            # linearly grow max timestep from 0.3*T to T over epochs
+            num_epochs = max(1, self.config.training.n_epochs - 1)
+            progress = epoch / num_epochs
+            T = params.params.num_timesteps
+            current_T = int(T * (0.3 + 0.7 * progress))
+            target_net = net.module if hasattr(net, "module") else net
+            if hasattr(target_net, "set_max_training_timestep"):
+                target_net.set_max_training_timestep(current_T)
 
         losses, additional_info = net(x, x_cond)
         if isinstance(losses, list):

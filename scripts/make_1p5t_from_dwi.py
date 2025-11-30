@@ -49,6 +49,61 @@ def _rician_noise(img: np.ndarray, sigma: float) -> np.ndarray:
     return np.sqrt((img + n1) ** 2 + n2 ** 2)
 
 
+def _estimate_tissue_contrast(b0: np.ndarray, brain_mask: np.ndarray) -> float:
+    """
+    Simple subject-level tissue contrast heuristic in [0, 1].
+    Uses a robust 10th–90th percentile range within the brain.
+    """
+    if brain_mask is None:
+        brain_mask = _otsu_mask(b0)
+    brain = b0[brain_mask > 0]
+    brain = brain[np.isfinite(brain)]
+    if brain.size < 100:
+        return 0.5
+    p10, p90 = np.percentile(brain, [10.0, 90.0])
+    contrast = float(max(p90 - p10, 0.0))
+    # Normalize by a rough scale to clamp into [0, 1]
+    norm_contrast = contrast / (p90 + 1e-8) if p90 > 0 else 0.0
+    return float(np.clip(norm_contrast, 0.0, 1.0))
+
+
+def _estimate_motion_level(b0: np.ndarray) -> float:
+    """
+    Crude motion proxy based on slice-to-slice absolute differences
+    along the last axis, normalized by overall intensity.
+    """
+    if b0.ndim != 3 or b0.shape[2] < 2:
+        return 0.0
+    vol = b0.astype(np.float32)
+    vol = np.nan_to_num(vol, nan=0.0, posinf=0.0, neginf=0.0)
+    diff = np.abs(np.diff(vol, axis=2))
+    mean_diff = float(np.mean(diff))
+    mean_signal = float(np.mean(np.abs(vol))) + 1e-8
+    motion = mean_diff / mean_signal
+    # Clamp into [0, 1] with a soft normalization
+    motion_clamped = motion / (motion + 1.0)
+    return float(np.clip(motion_clamped, 0.0, 1.0))
+
+
+def adaptive_degradation_params(b0: np.ndarray, brain_mask: np.ndarray = None) -> tuple:
+    """
+    Derive per-subject snr_scale and blur_sigma based on simple
+    tissue contrast and motion heuristics.
+
+    Returns:
+        adaptive_snr_scale, adaptive_blur_sigma
+    """
+    tissue_contrast = _estimate_tissue_contrast(b0, brain_mask)
+    motion_level = _estimate_motion_level(b0)
+
+    # Lower tissue contrast -> more aggressive SNR reduction
+    adaptive_snr_scale = 0.3 + 0.4 * (1.0 - tissue_contrast)
+    # More motion -> stronger blurring
+    adaptive_blur = 0.5 + 1.5 * motion_level
+
+    return float(adaptive_snr_scale), float(adaptive_blur)
+
+
 def _gaussian_blur(img: np.ndarray, sigma: float) -> np.ndarray:
     # very small separable Gaussian using numpy convolution
     if sigma <= 0:
@@ -116,6 +171,52 @@ def simulate_15t_from_3t(b0: np.ndarray, brain_mask: np.ndarray = None,
         y = _rician_noise(y, sigma)
     y = np.clip(y, 0.0, 1.0)
     # scale back to original intensity range
+    y = y * (b0.max() + 1e-8)
+    return y.astype(np.float32)
+
+
+def simulate_15t_from_3t_physics(b0: np.ndarray, brain_mask: np.ndarray = None,
+                                 snr_scale: float = 0.5, add_noise: bool = True) -> np.ndarray:
+    """
+    Physics-inspired 1.5T-like simulation:
+      - k-space low-pass filtering to mimic reduced resolution / bandwidth
+      - optional Rician noise to match a target SNR scale
+    """
+    x = b0.astype(np.float32)
+    x = np.clip(x, 0, np.percentile(x, 99.5))
+    x = x / (x.max() + 1e-8)
+
+    # k-space low-pass
+    kspace = np.fft.fftn(x)
+    kspace = np.fft.fftshift(kspace)
+    nz, ny, nx = kspace.shape
+    cz, cy, cx = nz // 2, ny // 2, nx // 2
+    cutoff_frac = 0.35
+    rz, ry, rx = cutoff_frac * cz, cutoff_frac * cy, cutoff_frac * cx
+    zz, yy, xx = np.ogrid[:nz, :ny, :nx]
+    mask = (((zz - cz) / (rz + 1e-8)) ** 2 +
+            ((yy - cy) / (ry + 1e-8)) ** 2 +
+            ((xx - cx) / (rx + 1e-8)) ** 2) <= 1.0
+    kspace_lp = kspace * mask
+    y = np.fft.ifftn(np.fft.ifftshift(kspace_lp)).real.astype(np.float32)
+
+    sigma = None
+    if add_noise:
+        if brain_mask is None:
+            brain_mask = _otsu_mask(x)
+        bg = x[brain_mask == 0]
+        if bg.size < 10:
+            bg = x.flatten()[::64]
+        sigma_bg = float(np.std(bg))
+        mean_signal = float(np.mean(x[brain_mask > 0]))
+        current_snr = mean_signal / (sigma_bg + 1e-8)
+        target_snr = current_snr * snr_scale
+        sigma = max(mean_signal / (target_snr + 1e-8), 1e-3)
+
+    y = np.clip(y, 0.0, 1.0)
+    if add_noise and sigma is not None:
+        y = _rician_noise(y, sigma)
+    y = np.clip(y, 0.0, 1.0)
     y = y * (b0.max() + 1e-8)
     return y.astype(np.float32)
 
@@ -286,14 +387,27 @@ def convert_subject(sub_dir: str, out_dir: str, args) -> Tuple[str, str]:
     if os.path.exists(mask_path):
         brain_mask = nib.load(mask_path).get_fdata().astype(np.float32) > 0.5
 
-    # 2) simulate 1.5T (Python-based degradation: blur + optional noise)
-    low = simulate_15t_from_3t(
-        b0,
-        brain_mask,
-        snr_scale=args.snr_scale,
-        blur_sigma=args.blur_sigma,
-        add_noise=not args.no_noise,
-    )
+    # 2) simulate 1.5T (Python-based degradation)
+    if getattr(args, "adaptive_degradation", False):
+        snr_scale_subj, blur_sigma_subj = adaptive_degradation_params(b0, brain_mask)
+    else:
+        snr_scale_subj, blur_sigma_subj = args.snr_scale, args.blur_sigma
+
+    if getattr(args, "physics_degradation", False):
+        low = simulate_15t_from_3t_physics(
+            b0,
+            brain_mask,
+            snr_scale=snr_scale_subj,
+            add_noise=not args.no_noise,
+        )
+    else:
+        low = simulate_15t_from_3t(
+            b0,
+            brain_mask,
+            snr_scale=snr_scale_subj,
+            blur_sigma=blur_sigma_subj,
+            add_noise=not args.no_noise,
+        )
     low_path = os.path.join(out_dir, 'low_1p5T.nii.gz')
     nib.save(nib.Nifti1Image(low, affine, header), low_path)
 
@@ -331,11 +445,15 @@ def main():
     ap.add_argument('--vox_mm', type=float, default=None, help='Optional isotropic voxel size (e.g., 1.5) via MRtrix mrgrid')
     ap.add_argument('--snr_scale', type=float, default=0.5, help='Target SNR scale vs 3T (~0.5 approximates 1.5T)')
     ap.add_argument('--blur_sigma', type=float, default=1.0, help='Gaussian blur sigma (voxels) before noise')
+    ap.add_argument('--adaptive_degradation', action='store_true',
+                    help='Use per-subject adaptive snr_scale and blur_sigma based on B0 contrast and motion.')
     ap.add_argument('--no_noise', action='store_true',
                     help='If set, do not add simulated Rician noise; rely only on blur/MRtrix resampling.')
     ap.add_argument('--use_mrtrix', action='store_true',
                     help='If set, run MRtrix3 preprocessing (mrconvert/mrgrid/dwi2mask) to create a clean DWI '
                          'and mask before extracting B0 and simulating 1.5T. Requires mrconvert, mrgrid, dwi2mask.')
+    ap.add_argument('--physics_degradation', action='store_true',
+                    help='Use a k-space low-pass + Rician noise degradation model instead of Gaussian blur.')
     ap.add_argument('--mrtrix_regrid_size', type=str, default=None,
                     help='Optional argument to pass to "mrgrid ... regrid -size <SIZE>". '
                          'Example: "145,174,145". If omitted, mrgrid regrid is run without -size.')

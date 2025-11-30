@@ -1,0 +1,106 @@
+runner: "BBDMRunner"
+
+training:
+  n_epochs: 20
+  n_steps: 100000
+  save_interval: 200
+  sample_interval: 200
+  validation_interval: 200
+  accumulate_grad_batches: 1
+
+testing:
+  clip_denoised: True
+  sample_num: 1
+
+data:
+  dataset_name: 'MRI_Paired_Slices_Disk_AdaptPhys'
+  dataset_type: 'mri_paired_slices_disk'
+  dataset_config:
+    root_dir: 'converted_1p5T_adapt_phys'   # <— set to your new out_root
+    high_name: 'b0_3T.nii.gz'
+    low_name: 'low_1p5T.nii.gz'
+    image_size: 256
+    channels: 3
+    to_normal: True
+    flip: True
+  train:
+    batch_size: 4
+    shuffle: True
+  val:
+    batch_size: 2
+    shuffle: False
+  test:
+    batch_size: 2
+
+model:
+  model_name: "ABridge_MRI_3Ch"
+  model_type: "ABridge"
+  latent_before_quant_conv: False
+  normalize_latent: False
+  only_load_latent_mean_std: False
+
+  EMA:
+    use_ema: True
+    ema_decay: 0.995
+    update_ema_interval: 8
+    start_ema_step: 3000
+
+  CondStageParams:
+    n_stages: 2
+    in_channels: 3
+    out_channels: 3
+
+  BB:
+    optimizer:
+      weight_decay: 0.000
+      optimizer: 'Adam'
+      lr: 1.e-4
+      beta1: 0.9
+
+    lr_scheduler:
+      factor: 0.5
+      patience: 1000
+      threshold: 0.0001
+      cooldown: 1000
+      min_lr: 5.e-7
+
+    params:
+      mt_type: 'linear'
+      objective: 'noise'
+      loss_type: 'l2'
+
+      skip_sample: True
+      sample_type: 'linear'
+      sample_step: 200
+
+      num_timesteps: 200
+      eta: 1.0
+      max_var: 1.0
+
+      UNetParams:
+        image_size: 256
+        in_channels: 6   # concat(x_t [3ch], y [3ch])
+        model_channels: 64
+        out_channels: 3
+        num_res_blocks: 3
+        attention_resolutions: !!python/tuple
+          - 64
+          - 32
+          - 16
+          - 8
+        channel_mult: !!python/tuple
+          - 1
+          - 2
+          - 4
+          - 4
+          - 8
+        conv_resample: True
+        dims: 2
+        num_heads: 8
+        num_head_channels: 64
+        use_scale_shift_norm: True
+        resblock_updown: True
+        use_spatial_transformer: False
+        context_dim:
+        condition_key: "concat"
+

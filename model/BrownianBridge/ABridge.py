@@ -26,16 +26,33 @@ class ABridgeModel(nn.Module):
         self.mt_type = model_params.mt_type
         self.max_var = model_params.max_var if model_params.__contains__("max_var") else 1
         self.eta = model_params.eta if model_params.__contains__("eta") else 1
+        # optional variants / training controls
+        self.bridge_variant = model_params.bridge_variant if model_params.__contains__("bridge_variant") else "single"
+        self.progressive_training = model_params.progressive_training if model_params.__contains__("progressive_training") else False
+        self.max_training_timestep = self.num_timesteps
         # loss and objective
         self.loss_type = model_params.loss_type
         self.objective = model_params.objective
 
         # UNet
         self.image_size = model_params.UNetParams.image_size
-        self.channels = model_params.UNetParams.in_channels
+        self.channels = model_params.UNetParams.in_channels  # input channels to UNet (e.g., x_t + y)
+        self.img_channels = model_params.UNetParams.out_channels  # output image channels (e.g., 3)
         self.condition_key = model_params.UNetParams.condition_key
 
         self.denoise_fn = UNetModel(**vars(model_params.UNetParams))
+
+        # optional multi-scale fusion for the bridge
+        if self.bridge_variant == "multiscale":
+            self.fusion_conv = nn.Conv2d(self.img_channels * 2, self.img_channels, kernel_size=1)
+
+        # optional subject-context scaffolding (not wired by default)
+        self.use_subject_context = model_params.use_subject_context if model_params.__contains__("use_subject_context") else False
+        if self.use_subject_context:
+            max_subjects = model_params.max_subjects if model_params.__contains__("max_subjects") else 1024
+            self.subject_embed_dim = model_params.subject_embed_dim if model_params.__contains__("subject_embed_dim") else 16
+            self.subject_embedding = nn.Embedding(max_subjects, self.subject_embed_dim)
+            self._current_subject_indices = None
 
         # sampling schedule
         self.skip_sample = model_params.skip_sample
@@ -67,6 +84,23 @@ class ABridgeModel(nn.Module):
     def get_parameters(self):
         return self.denoise_fn.parameters()
 
+    def set_max_training_timestep(self, max_t: int):
+        """
+        Limit the maximum timestep used when sampling t during training.
+        Intended to be driven by the runner for progressive curricula.
+        """
+        max_t = int(max(1, min(self.num_timesteps, max_t)))
+        self.max_training_timestep = max_t
+
+    def set_subject_indices(self, indices: torch.Tensor):
+        """
+        Store current batch subject indices (for future cross-subject context).
+        This is scaffolding only; embeddings are not yet used inside the UNet.
+        """
+        if not self.use_subject_context:
+            return
+        self._current_subject_indices = indices.long()
+
     def forward(self, x, y, context=None):
         if self.condition_key == "nocond":
             context = None
@@ -74,7 +108,9 @@ class ABridgeModel(nn.Module):
             context = y if context is None else context
         b, c, h, w, device, img_size, = *x.shape, x.device, self.image_size
         assert h == img_size and w == img_size, f'height and width of image must be {img_size}'
-        t = torch.randint(0, self.num_timesteps, (b,), device=device).long()
+        max_t = getattr(self, "max_training_timestep", self.num_timesteps)
+        max_t = max(1, min(self.num_timesteps, int(max_t)))
+        t = torch.randint(0, max_t, (b,), device=device).long()
         return self.p_losses(x, y, context, t)
 
     def p_losses(self, x0, y, context, t, noise=None):
@@ -111,7 +147,55 @@ class ABridgeModel(nn.Module):
         }
         return recloss, log_dict
     
+    def _downsample(self, x: torch.Tensor) -> torch.Tensor:
+        return F.avg_pool2d(x, kernel_size=2, stride=2, padding=0)
+
+    def _upsample(self, x: torch.Tensor, size) -> torch.Tensor:
+        return F.interpolate(x, size=size, mode="bilinear", align_corners=False)
+
+    def attention_fusion(self, x_low_up: torch.Tensor, x_high: torch.Tensor) -> torch.Tensor:
+        """
+        Fuse low- and high-frequency bridge outputs.
+        If a learned fusion conv is available, use it; otherwise, simple averaging.
+        """
+        if hasattr(self, "fusion_conv"):
+            fused = torch.cat([x_low_up, x_high], dim=1)
+            return self.fusion_conv(fused)
+        return 0.5 * (x_low_up + x_high)
+
+    def q_sample_multiscale(self, x0, y, t, noise=None):
+        noise = default(noise, lambda: torch.randn_like(x0))
+        T = torch.full((x0.shape[0],), self.num_timesteps, device=x0.device, dtype=torch.long)
+        m_t = (t / T).unsqueeze(1).unsqueeze(2).unsqueeze(3)
+        B_t = (1 - m_t) * (torch.sqrt(m_t / (1 - m_t)))
+
+        # High-frequency branch at full resolution
+        x_t_high = ((1. - m_t) * x0) + (m_t * y) + (B_t * noise)
+
+        # Low-frequency branch at downsampled resolution
+        x0_low = self._downsample(x0)
+        y_low = self._downsample(y)
+        noise_low = self._downsample(noise)
+        x_t_low = ((1. - m_t) * x0_low) + (m_t * y_low) + (B_t * noise_low)
+        x_t_low_up = self._upsample(x_t_low, size=x0.shape[2:])
+
+        x_t = self.attention_fusion(x_t_low_up, x_t_high)
+
+        if self.objective == 'grad':
+            objective = x_t - x0
+        elif self.objective == 'noise':
+            objective = noise
+        elif self.objective == 'ysubx':
+            objective = y - x0
+        else:
+            raise NotImplementedError()
+        return x_t, objective
+
     def q_sample(self, x0, y, t, noise=None):
+        # If enabled, use multi-scale bridge; otherwise fall back to the original single-scale version.
+        if getattr(self, "bridge_variant", "single") == "multiscale":
+            return self.q_sample_multiscale(x0, y, t, noise)
+
         noise = default(noise, lambda: torch.randn_like(x0))
         T = torch.full((x0.shape[0],), self.num_timesteps, device=x0.device, dtype=torch.long)
         m_t = (t/T).unsqueeze(1).unsqueeze(2).unsqueeze(3)
@@ -207,3 +291,63 @@ class ABridgeModel(nn.Module):
     @torch.no_grad()
     def sample(self, y, context=None, clip_denoised=True, sample_mid_step=False):
         return self.p_sample_loop(y, context, clip_denoised, sample_mid_step)
+
+
+class ResidualRefinementNet(nn.Module):
+    """
+    Lightweight residual refinement network operating in image space.
+    Used by ABridgeHybridModel to sharpen ABridge reconstructions.
+    """
+
+    def __init__(self, in_channels: int, out_channels: int, hidden_channels: int = 64):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(in_channels, hidden_channels, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(hidden_channels, hidden_channels, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(hidden_channels, out_channels, kernel_size=3, padding=1),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+class ABridgeHybridModel(ABridgeModel):
+    """
+    Hybrid variant of ABridge:
+      - Uses the standard ABridge Brownian bridge objective.
+      - Adds a small residual refinement head on top of x0_recon and y.
+    """
+
+    def __init__(self, model_config):
+        super().__init__(model_config)
+        model_params = model_config.BB.params
+        self.hybrid_loss_weight = model_params.hybrid_loss_weight if model_params.__contains__("hybrid_loss_weight") else 0.5
+        # refinement takes concatenated (y, x0_recon) in image space
+        refine_in_channels = self.img_channels * 2
+        self.refine_net = ResidualRefinementNet(refine_in_channels, self.img_channels)
+
+    def get_parameters(self):
+        # include both denoiser and refinement head
+        return list(self.denoise_fn.parameters()) + list(self.refine_net.parameters())
+
+    def p_losses(self, x0, y, context, t, noise=None):
+        # base ABridge loss and reconstruction
+        base_loss, log_dict = super().p_losses(x0, y, context, t, noise)
+        x0_recon = log_dict.get("x0_recon", None)
+        if x0_recon is None:
+            return base_loss, log_dict
+
+        # residual refinement on top of (y, x0_recon)
+        refine_input = torch.cat([y, x0_recon], dim=1)
+        delta = self.refine_net(refine_input)
+        x0_hybrid = x0_recon + delta
+
+        hybrid_loss = F.l1_loss(x0_hybrid, x0)
+        total_loss = base_loss + self.hybrid_loss_weight * hybrid_loss
+
+        log_dict["loss_hybrid"] = hybrid_loss
+        log_dict["x0_hybrid"] = x0_hybrid
+        log_dict["loss"] = total_loss
+        return total_loss, log_dict

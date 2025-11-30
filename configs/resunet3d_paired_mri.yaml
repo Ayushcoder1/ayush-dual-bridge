@@ -1,0 +1,21 @@
+model:
+  name: "ResUNet3D_AdaptPhys"
+  in_channels: 1
+  base_channels: 32
+  num_levels: 4
+
+data:
+  root_dir: "converted_1p5T_adapt_phys"  # update to your dataset path
+  patch_size: [64, 64, 64]
+  samples_per_subject: 128
+  num_workers: 4
+
+training:
+  n_epochs: 35
+  batch_size: 2
+  lr: 1.e-4
+  weight_decay: 0.0
+  lambda_grad: 0.1
+  device: "cuda:0"   # or "cpu"
+  out_dir: "results/resunet3d_adapt_phys"
+
